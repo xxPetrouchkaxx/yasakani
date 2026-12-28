@@ -576,6 +576,7 @@ void EngineQwen4::pp_init(int split_layer) {
   ck(cudaHostAlloc(&h_pp_ids_, size_t(kVerMaxT) * sizeof(int32_t), cudaHostAllocPortable), "pp ids buffer");
   ck(cudaEventCreateWithFlags(&ev_pp_ids_, cudaEventDisableTiming), "ev_pp_ids");
   ck(cudaEventCreateWithFlags(&ev_pp_in_, cudaEventDisableTiming), "ev_pp_in");
+  for (cudaEvent_t& e : ev_pp_chunk_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "ev_pp_chunk");
   Q4DeviceScope dev(front_->device_);
   ck(cudaEventCreateWithFlags(&ev_pp_out_, cudaEventDisableTiming), "ev_pp_out");
 }
@@ -1605,6 +1606,10 @@ void EngineQwen4::release_resources() noexcept {
   if (ev_pp_ids_) (void)cudaEventDestroy(ev_pp_ids_);
   if (ev_pp_in_) (void)cudaEventDestroy(ev_pp_in_);
   ev_pp_ids_ = ev_pp_in_ = nullptr;
+  for (cudaEvent_t& e : ev_pp_chunk_) {
+    if (e) (void)cudaEventDestroy(e);
+    e = nullptr;
+  }
   if (h_pp_H_) (void)cudaFreeHost(h_pp_H_);
   if (h_pp_ids_) (void)cudaFreeHost(h_pp_ids_);
   h_pp_H_ = nullptr;
@@ -3989,6 +3994,12 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   }
   reserve_kv(pos_ + N);
   frontier_logits_.invalidate();
+  // Two GPUs: queue a chunk while the one before it still runs, so that the front stage works on the next chunk during the back
+  // stage's part.  The streams keep the order of the work and pp_front_pass the order between them: the results are the same.
+  // The host stays one chunk ahead at most (cancel).  mmap PLE stages each chunk's rows in one host buffer: no overlap there.
+  const char* pp_env = std::getenv("YSKN_Q4_PP_OVERLAP");
+  const bool pp_overlap = front_ && !ple_is_mmap_ && !front_->ple_is_mmap_ && !(pp_env && !std::strcmp(pp_env, "0"));
+  int pp_chunk = 0;
   const bool do_pf_prof = (N >= 512) && PrefillProf::enabled();
   if (do_pf_prof) g_pf_prof.begin();
 #if defined(YSKN_HIP_RDNA4)
@@ -4004,7 +4015,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   const int dfl_keep_start = std::max(0, pos_end - Q4DFlash2::kWin);
   auto check_prefill_cancel = [&]() {
     if (cancel_token_.is_cancelled()) {
-      (void)cudaStreamSynchronize(st_);
+      (void)sync_stage_streams();
       if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
       ple_stage_busy_ = false;
       if (do_pf_prof) g_pf_prof.abort();
@@ -4057,6 +4068,9 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     const int T = yskn_q4::prefill_chunk_rows(N - off, cap, align_tail);
     const bool is_last = (off + T == N);
     ck(cudaMemcpyAsync(d_ids_, ids + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
+    if (pp_overlap) {
+      Q4DFlash2::set_int_async(d_pos0_, pos_, st_);
+    } else
 #if defined(YSKN_HIP_RDNA4)
     if (!ple_is_mmap_) {
       Q4DFlash2::set_int_async(d_pos0_, pos_, st_);
@@ -4128,6 +4142,13 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
         prepare_ple(off, ple_chunk_T(pos_, off));
       }
 #endif
+      if (pp_overlap) {
+        const int slot = pp_chunk & 1;
+        ck(cudaEventRecord(ev_pp_chunk_[slot], st_), "rec pp_chunk");
+        if (pp_chunk >= 1) ck(cudaEventSynchronize(ev_pp_chunk_[1 - slot]), "sync pp_chunk_prev");
+        ++pp_chunk;
+        check_prefill_cancel();
+      } else
 #if defined(YSKN_HIP_RDNA4)
       if (!ple_is_mmap_) {
         // 1-chunk-behind pipelining: keep next chunk queued without draining GPU, still cancel-responsive

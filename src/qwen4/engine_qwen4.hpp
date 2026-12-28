@@ -1869,6 +1869,7 @@ class EngineQwen4 {
   cudaEvent_t ev_pp_ids_ = nullptr;               // back: drafted ids are in h_pp_ids_
   cudaEvent_t ev_pp_out_ = nullptr;               // front: the residual is in h_pp_H_
   cudaEvent_t ev_pp_in_ = nullptr;                // back: h_pp_H_ was read and may be overwritten
+  cudaEvent_t ev_pp_chunk_[2] = {nullptr, nullptr};  // back: end of the last two prefill chunks (overlapped prefill)
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
