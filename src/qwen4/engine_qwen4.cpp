@@ -571,12 +571,18 @@ Q4Weight EngineQwen4::upload_embed_host(const Yqk4Container& c) {
 
 void EngineQwen4::pp_init(int split_layer) {
   (void)split_layer;
+  pp_make_handoff();
+  for (cudaEvent_t& e : ev_pp_chunk_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "ev_pp_chunk");
+}
+
+// The buffers and events between the two stages for the live conversation.
+void EngineQwen4::pp_make_handoff() {
   // Portable: one GPU writes these buffers and the other one reads them.
   ck(cudaHostAlloc(&h_pp_H_, size_t(kTmax) * hc_ * H_ * sizeof(float), cudaHostAllocPortable), "pp residual buffer");
   ck(cudaHostAlloc(&h_pp_ids_, size_t(kVerMaxT) * sizeof(int32_t), cudaHostAllocPortable), "pp ids buffer");
   ck(cudaEventCreateWithFlags(&ev_pp_ids_, cudaEventDisableTiming), "ev_pp_ids");
   ck(cudaEventCreateWithFlags(&ev_pp_in_, cudaEventDisableTiming), "ev_pp_in");
-  for (cudaEvent_t& e : ev_pp_chunk_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "ev_pp_chunk");
+  ck(cudaEventCreateWithFlags(&ev_round_, cudaEventDisableTiming), "ev_round");
   Q4DeviceScope dev(front_->device_);
   ck(cudaEventCreateWithFlags(&ev_pp_out_, cudaEventDisableTiming), "ev_pp_out");
 }
@@ -621,6 +627,12 @@ void EngineQwen4::stage_forward(int T, int gcap, bool sparse_now, bool verify_m8
 void EngineQwen4::pp_front_pass(int T, const int32_t* host_ids, int gcap, bool sparse_now, bool verify_m8, bool use_graph,
                                 bool prefill_qsa, std::vector<LayerChecksum>* out_chk) {
   if (!front_) return;
+  pp_front_queue(T, host_ids, gcap, sparse_now, verify_m8, use_graph, prefill_qsa, out_chk);
+  pp_back_load(T);
+}
+
+void EngineQwen4::pp_front_queue(int T, const int32_t* host_ids, int gcap, bool sparse_now, bool verify_m8, bool use_graph,
+                                 bool prefill_qsa, std::vector<LayerChecksum>* out_chk) {
   EngineQwen4& f = *front_;
   const size_t h_bytes = size_t(T) * size_t(hc_) * size_t(H_) * sizeof(float);
   if (!host_ids) {
@@ -635,7 +647,11 @@ void EngineQwen4::pp_front_pass(int T, const int32_t* host_ids, int gcap, bool s
     f.ple_ctx2_h_[0] = ple_ctx2_h_[0];
     f.ple_ctx2_h_[1] = ple_ctx2_h_[1];
     if (host_ids) {
-      ck(cudaMemcpyAsync(f.d_ids_, host_ids, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, f.st_), "pp ids h2d");
+      if (T == 8) {  // a round: the ids travel with the launch, no copy from pageable memory
+        Q4DFlash2::set_verify_ids8_pos_async(f.d_ids_, host_ids, f.d_pos0_, pos_, f.st_);
+      } else {
+        ck(cudaMemcpyAsync(f.d_ids_, host_ids, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, f.st_), "pp ids h2d");
+      }
     } else {
       ck(cudaStreamWaitEvent(f.st_, ev_pp_ids_, 0), "pp ids wait");
       ck(cudaMemcpyAsync(f.d_ids_, h_pp_ids_, size_t(T) * sizeof(int32_t), cudaMemcpyHostToDevice, f.st_), "pp ids h2d");
@@ -650,6 +666,11 @@ void EngineQwen4::pp_front_pass(int T, const int32_t* host_ids, int gcap, bool s
     ck(cudaMemcpyAsync(h_pp_H_, f.d_H_, h_bytes, cudaMemcpyDeviceToHost, f.st_), "pp residual d2h");
     ck(cudaEventRecord(ev_pp_out_, f.st_), "pp residual rec");
   }
+}
+
+void EngineQwen4::pp_back_load(int T) {
+  if (back_slot_ >= 0) throw std::logic_error("back stage: the verify pass of the other conversation waits for its commit");
+  const size_t h_bytes = size_t(T) * size_t(hc_) * size_t(H_) * sizeof(float);
   ck(cudaStreamWaitEvent(st_, ev_pp_out_, 0), "pp residual wait");
   ck(cudaMemcpyAsync(d_H_, h_pp_H_, h_bytes, cudaMemcpyHostToDevice, st_), "pp residual h2d");
   ck(cudaEventRecord(ev_pp_in_, st_), "pp residual read rec");
@@ -1594,32 +1615,29 @@ void EngineQwen4::release_resources() noexcept {
   }
   ple_stage_busy_ = false;
 
-  if (front_) {
-    int back_dev = device_;
-    (void)cudaGetDevice(&back_dev);
-    (void)cudaSetDevice(front_->device_);
-    if (ev_pp_out_) (void)cudaEventDestroy(ev_pp_out_);
-    ev_pp_out_ = nullptr;
-    front_.reset();
-    (void)cudaSetDevice(back_dev);
+  for (int s = 0; s < n_slots_; ++s) {  // the conversations that are not live
+    if (s == live_slot_) continue;
+    swap_conv(slots_[size_t(s)]);
+    release_conv();
+    swap_conv(slots_[size_t(s)]);
   }
-  if (ev_pp_ids_) (void)cudaEventDestroy(ev_pp_ids_);
-  if (ev_pp_in_) (void)cudaEventDestroy(ev_pp_in_);
-  ev_pp_ids_ = ev_pp_in_ = nullptr;
+  release_conv();
+  n_slots_ = 1;
   for (cudaEvent_t& e : ev_pp_chunk_) {
     if (e) (void)cudaEventDestroy(e);
     e = nullptr;
   }
-  if (h_pp_H_) (void)cudaFreeHost(h_pp_H_);
-  if (h_pp_ids_) (void)cudaFreeHost(h_pp_ids_);
-  h_pp_H_ = nullptr;
-  h_pp_ids_ = nullptr;
+  if (front_) {
+    int back_dev = device_;
+    (void)cudaGetDevice(&back_dev);
+    (void)cudaSetDevice(front_->device_);
+    front_.reset();
+    (void)cudaSetDevice(back_dev);
+  }
 
-  destroy_graph();
 #if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
   kv_pages_.reset();
 #endif
-  free_ckpt_slots();
   steer_.clear();
   loop_.free_all();
   vision_.reset();
@@ -1637,10 +1655,6 @@ void EngineQwen4::release_resources() noexcept {
   if (h_spec_logits_) {
     (void)cudaFreeHost(h_spec_logits_);
     h_spec_logits_ = nullptr;
-  }
-  if (h_ver_pin_) {
-    (void)cudaFreeHost(h_ver_pin_);
-    h_ver_pin_ = nullptr;
   }
   if (h_ple_stage_f32_) {
     (void)cudaFreeHost(h_ple_stage_f32_);
@@ -1807,6 +1821,198 @@ void EngineQwen4::set_loop_omega(float omega) {
   }
   loop_.cfg.cd_omega = omega;
   invalidate_checkpoints();
+}
+
+void EngineQwen4::release_conv() noexcept {
+  destroy_graph();
+  if (dflash_) dflash_->destroy_graphs();
+  free_ckpt_slots();
+  if (h_ver_pin_) (void)cudaFreeHost(h_ver_pin_);
+  h_ver_pin_ = nullptr;
+  if (ev_pp_out_ && front_) {
+    int back_dev = device_;
+    (void)cudaGetDevice(&back_dev);
+    (void)cudaSetDevice(front_->device_);
+    (void)cudaEventDestroy(ev_pp_out_);
+    (void)cudaSetDevice(back_dev);
+  }
+  if (ev_pp_ids_) (void)cudaEventDestroy(ev_pp_ids_);
+  if (ev_pp_in_) (void)cudaEventDestroy(ev_pp_in_);
+  if (ev_round_) (void)cudaEventDestroy(ev_round_);
+  ev_pp_out_ = ev_pp_ids_ = ev_pp_in_ = ev_round_ = nullptr;
+  if (h_pp_H_) (void)cudaFreeHost(h_pp_H_);
+  if (h_pp_ids_) (void)cudaFreeHost(h_pp_ids_);
+  h_pp_H_ = nullptr;
+  h_pp_ids_ = nullptr;
+}
+
+void EngineQwen4::swap_conv(ConvSlot& s) noexcept {
+  using std::swap;
+  if (s.layers.size() == layers_.size()) {
+    for (size_t i = 0; i < layers_.size(); ++i) {
+      Q4LayerWeights& w = layers_[i];
+      ConvSlot::Layer& c = s.layers[i];
+      swap(w.gdn_conv_st, c.gdn_conv_st);
+      swap(w.gdn_S, c.gdn_S);
+      swap(w.ple_conv_st, c.ple_conv_st);
+      swap(w.k_bf16, c.k_bf16);
+      swap(w.v_bf16, c.v_bf16);
+      swap(w.rotg4, c.rotg4);
+      swap(w.idx_kp_fp8, c.idx_kp_fp8);
+      swap(w.idx_kp_sc, c.idx_kp_sc);
+      swap(w.idx_tail_k, c.idx_tail_k);
+      swap(w.idx_tail_pos0, c.idx_tail_pos0);
+      swap(w.idx_tail_len, c.idx_tail_len);
+    }
+  }
+  swap(d_gdn_S_pool_, s.gdn_S_pool);
+  swap(d_gdn_conv_pool_, s.gdn_conv_pool);
+  swap(d_ple_ctx2_, s.ple_ctx2);
+  swap(ple_ctx2_h_, s.ple_ctx2_h);
+  swap(pos_, s.pos);
+  swap(rope_delta_, s.rope_delta);
+  swap(d_ids_, s.ids);
+  swap(d_pos0_, s.pos0);
+  swap(d_n_commit_, s.n_commit);
+  swap(d_ver_toks_out_, s.ver_toks_out);
+  swap(d_tok_out_, s.tok_out);
+  swap(d_ple_gvn_, s.ple_gvn);
+  swap(d_logits_, s.logits);
+  swap(d_x_keep_, s.x_keep);
+  swap(d_x_h_keep_, s.x_h_keep);
+  swap(verify_bufs_ready_, s.verify_bufs_ready);
+  swap(h_ver_pin_, s.ver_pin);
+  swap(d_ver_gdn_qkvz8_, s.ver_qkvz8);
+  swap(d_ver_gdn_q8_, s.ver_q8);
+  swap(d_ver_gdn_k8_, s.ver_k8);
+  swap(d_ver_gdn_v8_, s.ver_v8);
+  swap(d_ver_gdn_b8_, s.ver_b8);
+  swap(d_ver_gdn_g8_, s.ver_g8);
+  swap(d_ver_rtag_snap_, s.ver_rtag);
+  swap(d_ver_rk8_snap_, s.ver_rk8);
+  swap(d_ver_rv8_snap_, s.ver_rv8);
+  swap(d_ver_idx_k_snap_, s.ver_idx_k);
+  swap(d_ver_idx_m_snap_, s.ver_idx_m);
+  swap(d_qsa_metas_, s.qsa_metas);
+  swap(h_pp_H_, s.pp_H);
+  swap(h_pp_ids_, s.pp_ids);
+  swap(ev_pp_ids_, s.ev_ids);
+  swap(ev_pp_out_, s.ev_out);
+  swap(ev_pp_in_, s.ev_in);
+  swap(ev_round_, s.ev_round);
+  swap(decode_graph_, s.decode_graph);
+  swap(graph_sparse_, s.g_sparse);
+  swap(graph_gcap_, s.g_gcap);
+  swap(graph_rope_delta_, s.g_rope);
+  swap(verify_graph_, s.verify_graph);
+  swap(vgraph_sparse_, s.v_sparse);
+  swap(vgraph_gcap_, s.v_gcap);
+  swap(vgraph_rope_delta_, s.v_rope);
+  swap(verify_only_graph_, s.vonly_graph);
+  swap(vonly_sparse_, s.vo_sparse);
+  swap(vonly_gcap_, s.vo_gcap);
+  swap(vonly_rope_delta_, s.vo_rope);
+  swap(commit_graph_, s.commit_graph);
+  swap(hybrid_, s.hybrid);
+  swap(samp_cfg_, s.samp_cfg);
+  swap(rng_, s.rng);
+  swap(frontier_logits_, s.frontier);
+  swap(ckpt_slots_, s.ckpt);
+  swap(ckpt_ring_cursor_, s.ckpt_cursor);
+  swap(round_, s.round);
+  swap(fed_history_base_pos_, s.fed_base);
+  swap(fed_history_, s.fed);
+  swap(prefix_hashes_, s.hashes);
+  swap(prefix_branch_epoch_, s.epoch);
+  if (dflash_) dflash_->swap_conv(s.draft);
+}
+
+// The device memory of another conversation, as in the constructor.
+void EngineQwen4::alloc_conv(ConvSlot& s) {
+  const size_t G = size_t(n_gdn_total_), M = size_t(max_ctx_), Mg = size_t((max_ctx_ + 3) / 4);
+  auto get = [&](auto*& p, size_t bytes) { p = static_cast<std::remove_reference_t<decltype(p)>>(alloc_gpu(bytes)); };
+  get(s.gdn_S_pool, G * 32 * 128 * 128 * sizeof(float));
+  get(s.gdn_conv_pool, G * 8192 * 3 * sizeof(float));
+  get(s.ple_ctx2, 2 * sizeof(int32_t));
+  get(s.ids, size_t(kTmax) * sizeof(int32_t));
+  get(s.pos0, sizeof(int32_t));
+  get(s.tok_out, sizeof(int32_t));
+  get(s.logits, size_t(V_) * sizeof(float));
+  get(s.x_keep, size_t(H_) * sizeof(float));
+  get(s.x_h_keep, size_t(H_) * sizeof(__half));
+  if (d_ple_gvn_) get(s.ple_gvn, size_t(kTmax) * 8192 * sizeof(float));
+  s.layers.resize(layers_.size());
+  for (size_t i = 0; i < layers_.size(); ++i) {
+    const Q4LayerWeights& w = layers_[i];
+    ConvSlot::Layer& c = s.layers[i];
+    if (w.ple_conv_st) get(c.ple_conv_st, 8192ull * 9 * sizeof(float));
+    if (w.gdn_S) {
+      c.gdn_conv_st = s.gdn_conv_pool + size_t(w.gdn_idx) * 8192 * 3;
+      c.gdn_S = s.gdn_S_pool + size_t(w.gdn_idx) * 32 * 128 * 128;
+    }
+    if (!w.idx_tail_k) continue;  // not a QSA layer of this stage
+    if (w.k_bf16) {
+      get(c.k_bf16, 2 * M * 256 * sizeof(uint16_t));
+      get(c.v_bf16, 2 * M * 256 * sizeof(uint16_t));
+    } else {
+      Q4RotG4Layer& r = c.rotg4;
+      r.enabled = true;
+      r.max_ctx = max_ctx_;
+      get(r.kp, 2 * M * 128);
+      get(r.vp, 2 * M * 128);
+      get(r.ks, 2 * M * sizeof(uint64_t));
+      get(r.vs, 2 * M * sizeof(uint64_t));
+      get(r.ksink, size_t(2) * Q4RotG4Layer::kSinks * 256 * 2);
+      get(r.vsink, size_t(2) * Q4RotG4Layer::kSinks * 256 * 2);
+      get(r.kring, size_t(2) * Q4RotG4Layer::kRing * 256 * 2);
+      get(r.vring, size_t(2) * Q4RotG4Layer::kRing * 256 * 2);
+      get(r.rtag, size_t(Q4RotG4Layer::kRing) * sizeof(int32_t));
+    }
+    get(c.idx_kp_fp8, Mg * 128);
+    get(c.idx_kp_sc, Mg * sizeof(float));
+    get(c.idx_tail_k, 128 * sizeof(float));
+    get(c.idx_tail_pos0, sizeof(int32_t));
+    get(c.idx_tail_len, sizeof(int32_t));
+  }
+  if (dflash_) dflash_->alloc_conv(s.draft);
+  s.hybrid = hybrid_;
+  s.samp_cfg = samp_cfg_;
+}
+
+void EngineQwen4::open_slots(int n) {
+  if (n < 1 || n > kMaxSlots) throw std::invalid_argument("Invalid number of conversations");
+  if (n == n_slots_) return;
+  if (n_slots_ != 1) throw std::runtime_error("Unsupported: the number of conversations is fixed once set");
+#if !defined(YSKN_HIP) && !defined(__HIP_PLATFORM_AMD__)
+  if (kv_pages_) throw std::runtime_error("Unsupported: two conversations with dynamic KV");
+#endif
+  if (loop_.on || steer_.count() > 0 || has_vision())
+    throw std::runtime_error("Unsupported: two conversations with loop, steer or vision");
+  if (stage_last_ && !front_) throw std::runtime_error("Unsupported: two conversations need the two-GPU layer split");
+  if (front_) {
+    Q4DeviceScope dev(front_->device_);
+    front_->open_slots(n);
+  }
+  slots_[0].layers.resize(layers_.size());  // swapped out into by select_slot
+  alloc_conv(slots_[1]);
+  frontier_logits_.invalidate();  // its row was not kept
+  d_x_keep_ = static_cast<float*>(alloc_gpu(size_t(H_) * sizeof(float)));
+  d_x_h_keep_ = static_cast<__half*>(alloc_gpu(size_t(H_) * sizeof(__half)));
+  n_slots_ = n;
+  if (!front_) return;  // the back stage goes on for both
+  select_slot(1);
+  pp_make_handoff();
+  reset_state();
+  select_slot(0);
+}
+
+void EngineQwen4::select_slot(int i) {
+  if (i < 0 || i >= n_slots_) throw std::invalid_argument("Invalid conversation number");
+  if (i == live_slot_) return;
+  if (front_) front_->select_slot(i);
+  swap_conv(slots_[size_t(live_slot_)]);
+  swap_conv(slots_[size_t(i)]);
+  live_slot_ = i;
 }
 
 void EngineQwen4::destroy_graph() {
@@ -2254,6 +2460,8 @@ void EngineQwen4::reset_state() {
   staged_verify_active_ = false;
   staged_verify_M_ = 0;
   staged_verify_pos0_ = 0;
+  if (back_slot_ == live_slot_) back_slot_ = -1;
+  round_ = SpecRound{};
   frontier_logits_.invalidate();
   rng_.reseed(samp_cfg_.seed);
   cancel_token_.clear();
@@ -3999,6 +4207,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   // The host stays one chunk ahead at most (cancel).  mmap PLE stages each chunk's rows in one host buffer: no overlap there.
   const char* pp_env = std::getenv("YSKN_Q4_PP_OVERLAP");
   const bool pp_overlap = front_ && !ple_is_mmap_ && !front_->ple_is_mmap_ && !(pp_env && !std::strcmp(pp_env, "0"));
+  const bool hooked = hook_live_ && chunk_hook_ && pp_overlap;
   int pp_chunk = 0;
   const bool do_pf_prof = (N >= 512) && PrefillProf::enabled();
   if (do_pf_prof) g_pf_prof.begin();
@@ -4013,8 +4222,14 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
   const bool align_tail = yskn_q4::align_prefill_tail();
   const int pos_end = pos_ + N;
   const int dfl_keep_start = std::max(0, pos_end - Q4DFlash2::kWin);
-  auto check_prefill_cancel = [&]() {
-    if (cancel_token_.is_cancelled()) {
+  int off = 0;
+  int appended_off = 0;
+  bool paused = false;
+  int chunk_rows = 0;  // of the chunk on its way (0: between two chunks)
+  int unit_end = 0;
+  bool unit_full = false;
+  auto check_prefill_cancel = [&](bool stop = false) {
+    if (stop || cancel_token_.is_cancelled()) {
       (void)sync_stage_streams();
       if (st_ple_) (void)cudaStreamSynchronize(st_ple_);
       ple_stage_busy_ = false;
@@ -4022,8 +4237,16 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
       throw std::runtime_error("EngineQwen4::prefill cancelled");
     }
   };
-  int off = 0;
-  int appended_off = 0;
+  auto call_hook = [&](int phase) {  // the other conversation may be live inside
+    if (!hooked) return;
+    const int me = live_slot_;
+    hook_live_ = false;
+    const int r = chunk_hook_(chunk_hook_user_, phase);
+    hook_live_ = true;
+    select_slot(me);
+    if (r == 2 && off + chunk_rows < N) paused = true;
+    check_prefill_cancel(r != 0 && r != 2);
+  };
 #if defined(YSKN_HIP_RDNA4)
   int pf_chunk_idx = 0;
 #else
@@ -4065,7 +4288,20 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     int cap = q4_qsa_is_sparse(pos_ + kTmax - 1) ? idx_chunk_cap : kTmax;
 #endif
     cap = std::min(cap, loop_chunk_cap);
-    const int T = yskn_q4::prefill_chunk_rows(N - off, cap, align_tail);
+    // A unit is the chunk as it is without a hook.  The number of rows selects the kernels, and those round differently: so only a
+    // full unit is cut (into equal parts, which give the same bits), the rest at the end never, and a pause waits for a unit's end.
+    if (off == unit_end) {
+      if (paused) {
+        N = off;
+        compute_logits = false;
+        break;
+      }
+      unit_end = off + yskn_q4::prefill_chunk_rows(N - off, cap, align_tail);
+      unit_full = unit_end - off == cap;
+    }
+    int T = unit_end - off;
+    if (hooked && chunk_hook_rows_ > 0 && unit_full && !(paused && unit_end < N)) T = std::min(T, chunk_hook_rows_);
+    if (unit_end == N) paused = false;  // the end is as near
     const bool is_last = (off + T == N);
     ck(cudaMemcpyAsync(d_ids_, ids + off, T * sizeof(int32_t), cudaMemcpyHostToDevice, st_), "prefill ids");
     if (pp_overlap) {
@@ -4091,7 +4327,13 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     } else
 #endif
     if (ple_is_mmap_) stage_ple_mmap_async(ids + off, T);
-    pp_front_pass(T, ids + off, -1, false, false, /*use_graph=*/false, /*prefill_qsa=*/true, is_last ? out_chk : nullptr);
+    if (front_) {
+      pp_front_queue(T, ids + off, -1, false, false, /*use_graph=*/false, /*prefill_qsa=*/true, is_last ? out_chk : nullptr);
+      chunk_rows = T;
+      call_hook(0);
+      chunk_rows = 0;
+      pp_back_load(T);
+    }
     forward_tokens(T, is_last && compute_logits, is_last ? out_chk : nullptr, -1, false,
                    nullptr, nullptr, nullptr, 0, false, true, /*prefill_qsa=*/true);
     ck(cudaGetLastError(), "prefill forward_tokens");
@@ -4131,6 +4373,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     pos_ += T;
     off += T;
     if (!is_last) {
+      call_hook(1);
 #if !defined(YSKN_HIP_RDNA4)
       if (pipeline_ple) {
         // GPU is executing the current chunk. Build only into the other pair:
@@ -4168,7 +4411,7 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
         ple_stage_busy_ = false;
         check_prefill_cancel();
       }
-      if (capture_prompt_ckpt && (N - off) <= cap) {
+      if (capture_prompt_ckpt && off == unit_end && (N - off) <= cap) {
         ck(cudaStreamSynchronize(st_), "prefill penultimate ckpt sync");
         ple_stage_busy_ = false;
         hybrid_.append_tokens(ids + appended_off, off - appended_off);
@@ -4195,10 +4438,22 @@ int32_t EngineQwen4::prefill_internal(const int32_t* ids, int N, std::vector<Lay
     next_tok = resolve_unmasked_greedy_last_tok(next_tok);
   }
   if (do_pf_prof) g_pf_prof.finish_and_print(N, st_);
-  if (capture_prompt_ckpt) {
+  prefill_fed_ = N;
+  if (capture_prompt_ckpt && !paused) {
     capture_prompt_boundary_checkpoint();
   }
-  return next_tok;
+  return paused ? -1 : next_tok;
+}
+
+int32_t EngineQwen4::prefill_part(const int32_t* ids, int n, bool resume) {
+  prefill_fed_ = 0;
+  struct Live {
+    bool& on;
+    explicit Live(bool& b) : on(b) { on = true; }
+    ~Live() { on = false; }
+  } live(hook_live_);
+  if (!resume) return prefill(std::vector<int32_t>(ids, ids + std::max(n, 0)));
+  return prefill_internal(ids, n, nullptr, /*capture_prompt_ckpt=*/(rope_delta_ == 0));
 }
 
 int32_t EngineQwen4::prefill_multimodal(
@@ -4403,7 +4658,7 @@ int32_t EngineQwen4::decode_one(int32_t tok_id, bool use_graph, bool update_draf
     logits_slot = 0;
   }
 #endif
-  frontier_logits_.publish(pos_, logits_slot);
+  publish_row(logits_slot);
   return resolve_unmasked_greedy_last_tok(next_tok);
 }
 
@@ -4443,6 +4698,13 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     return res;
   }
 
+#if !defined(YSKN_HIP_RDNA4)
+  if (front_) {
+    (void)begin_spec_round(frontier_tok, max_draft, max_out, use_graph);
+    queue_back_round();
+    return end_spec_round(stop_ids, n_stop_ids, out_tokens);
+  }
+#endif
   reserve_kv(pos_ + 8);  // verifier writes the whole tile, including rejected draft positions
   ensure_verify_buffers();
   maybe_capture_rolling_checkpoint();
@@ -4462,30 +4724,11 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   const int max_groups_alloc = (max_ctx_ + 3) / 4;
   const int need_gcap = sparse_now ? std::min(max_groups_alloc, ((cur_groups + 4095) / 4096) * 4096) : 0;
 
-  auto run_verify_only_m8 = [&]() {
-    if (eff_graph) {
-      if (!verify_only_graph_ || vonly_sparse_ != sparse_now || (sparse_now && need_gcap > vonly_gcap_) ||
-          vonly_rope_delta_ != rope_delta_) {
-        if (verify_only_graph_) { cudaGraphExecDestroy(verify_only_graph_); verify_only_graph_ = nullptr; }
-        Q4GraphCaptureGuard cg(st_);
-        cg.begin(cudaStreamCaptureModeRelaxed, "ver_only beginCapture");
-#if defined(YSKN_HIP_RDNA4)
-        forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true,
-                       nullptr, nullptr, nullptr, 0, false, /*allow_sh_overlap=*/false);
-#else
-        forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
-#endif
-        cg.end_and_instantiate(&verify_only_graph_, "ver_only endCapture", "ver_only graphInstantiate");
-        vonly_sparse_ = sparse_now;
-        vonly_gcap_ = need_gcap;
-        vonly_rope_delta_ = rope_delta_;
-      }
-      ck(cudaGraphLaunch(verify_only_graph_, st_), "ver_only graphLaunch");
-    } else {
-      forward_tokens(8, true, nullptr, need_gcap, /*verify_m8=*/true);
-      ck(cudaGetLastError(), "verify_only forward_tokens");
-    }
-  };
+  SpecRound r;
+  r.eff_graph = eff_graph;
+  r.sparse_now = sparse_now;
+  r.need_gcap = need_gcap;
+  auto run_verify_only_m8 = [&]() { EngineQwen4::run_verify_only_m8(r); };
 
 #if defined(YSKN_HIP_RDNA4)
   bool did_m16_verify = false;
@@ -4726,9 +4969,6 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     hybrid_mode = -1;
   }
 
-  const int32_t* verify_ids = h_ver_pin_;            // [0..kVerMaxT-1]
-  const int32_t* drafted    = h_ver_pin_ + 1;        // [0..kVerMaxT-2]
-  const int32_t* ver_toks   = h_ver_pin_ + kVerMaxT; // [0..kVerMaxT-1]
 #else
   // 0. Lossless Hybrid Prompt-Lookup N-gram Controller (< 1 us host O(1) lookup!):
   //    When prompt/history N-gram (n=5,4,3) yields >= YSKN_Q4_LOOKUP_MIN candidates (and passes miss guard),
@@ -4748,7 +4988,6 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
       // Zero extra GPU sync in PLE_MMAP mode: all 8 IDs are already on CPU!
       stage_ple_mmap_async(ids8, 8);
     }
-    pp_front_pass(8, ids8, need_gcap, sparse_now, true, eff_graph, false, nullptr);
     run_verify_only_m8();
     // Only need 32B pinned D2H of ver_toks[0..7] (d_ids_[8..15]); ids8[0..7] already in h_ver_pin_[0..7]!
     ck(cudaMemcpyAsync(h_ver_pin_ + 8, d_ver_toks_out_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver lookup d2h8");
@@ -4758,21 +4997,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     // 1+2. Zero-Sync Unified DFlash2 Draft(7) + Batch-8 Read-Only Verify!
     Q4DFlash2::set_two_ints_async(d_ids_, frontier_tok, d_pos0_, pos0, st_);
 
-    if (front_) {
-      // Layer split: draft here, front stage there, then the verify pass of this stage.  Only mmap PLE needs the drafted
-      // ids on the host in between.
-      dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/eff_graph);
-      const int32_t* front_ids = nullptr;
-      if (front_->ple_is_mmap_) {
-        ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver pp ids");
-        ck(cudaStreamSynchronize(st_), "ver pp draft sync");
-        front_ids = h_ver_pin_;
-      }
-      pp_front_pass(8, front_ids, need_gcap, sparse_now, true, eff_graph, false, nullptr);
-      run_verify_only_m8();
-      ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "ver pp d2h16");
-      ck(cudaStreamSynchronize(st_), "ver pp sync");
-    } else if (ple_is_mmap_) {
+    if (ple_is_mmap_) {
       // PLE_MMAP mode: draft 7 tokens first, read back the 8 candidate IDs (32 B), stage their PLE rows via OS page cache,
       // then run the cached M=8 verify_only_graph_. Pinned PLE modes take the zero-overhead else branch below.
       dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), /*use_graph=*/eff_graph);
@@ -4812,15 +5037,140 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
     }
   }
 
-  const int32_t* verify_ids = h_ver_pin_;      // [0..7]
-  const int32_t* drafted    = h_ver_pin_ + 1;  // [0..6]
-  const int32_t* ver_toks   = h_ver_pin_ + 8;  // [0..7]
-
   // 3. Exact Verification + Stop-Token Handling:
   //    - temperature <= 0.0: 100% untouched greedy fast path (zero extra overhead!).
   //    - temperature >  0.0: exact lossless Leviathan et al. (2023) Theorem 1 rejection sampling
   //      for deterministic drafts (reuses single d_logits_ buffer -> 0 B extra VRAM!).
   const int draft_cap = use_lookup ? std::min(lprop.n_cand, draft_cap_req) : draft_cap_req;
+#endif
+  r.use_lookup = use_lookup;
+  r.lprop = lprop;
+  r.pos0 = pos0;
+  r.draft_cap = draft_cap;
+  r.max_out = max_out;
+#if defined(YSKN_HIP_RDNA4)
+  r.hybrid_mode = hybrid_mode;
+  r.hybrid_match_pos = hybrid_match_pos;
+  r.hybrid_resumed = hybrid_resumed;
+  r.did_m16_verify = did_m16_verify;
+#endif
+  return accept_and_commit(r, stop_ids, n_stop_ids, out_tokens);
+}
+
+void EngineQwen4::run_verify_only_m8(const SpecRound& r) {
+  if (r.eff_graph) {
+    if (!verify_only_graph_ || vonly_sparse_ != r.sparse_now || (r.sparse_now && r.need_gcap > vonly_gcap_) ||
+        vonly_rope_delta_ != rope_delta_) {
+      if (verify_only_graph_) { cudaGraphExecDestroy(verify_only_graph_); verify_only_graph_ = nullptr; }
+      Q4GraphCaptureGuard cg(st_);
+      cg.begin(cudaStreamCaptureModeRelaxed, "ver_only beginCapture");
+#if defined(YSKN_HIP_RDNA4)
+      forward_tokens(8, true, nullptr, r.need_gcap, /*verify_m8=*/true,
+                     nullptr, nullptr, nullptr, 0, false, /*allow_sh_overlap=*/false);
+#else
+      forward_tokens(8, true, nullptr, r.need_gcap, /*verify_m8=*/true);
+#endif
+      cg.end_and_instantiate(&verify_only_graph_, "ver_only endCapture", "ver_only graphInstantiate");
+      vonly_sparse_ = r.sparse_now;
+      vonly_gcap_ = r.need_gcap;
+      vonly_rope_delta_ = rope_delta_;
+    }
+    ck(cudaGraphLaunch(verify_only_graph_, st_), "ver_only graphLaunch");
+  } else {
+    forward_tokens(8, true, nullptr, r.need_gcap, /*verify_m8=*/true);
+    ck(cudaGetLastError(), "verify_only forward_tokens");
+  }
+}
+
+#if !defined(YSKN_HIP_RDNA4)
+bool EngineQwen4::begin_spec_round(int32_t frontier_tok, int max_draft, int max_out, bool use_graph) {
+  if (!front_) throw std::runtime_error("Unsupported: a round in parts needs the two-GPU layer split");
+  if (round_.begun) throw std::logic_error("begin_spec_round: the last round has not ended");
+  if (back_slot_ >= 0) throw std::logic_error("begin_spec_round: the verify pass of the other conversation waits for its commit");
+  if (!dflash_ || max_draft <= 0 || max_out <= 1 || pos_ + 8 > kv_limit_) return false;
+  reserve_kv(pos_ + 8);  // verifier writes the whole tile, including rejected draft positions
+  ensure_verify_buffers();
+  maybe_capture_rolling_checkpoint();
+  frontier_logits_.invalidate();
+  SpecRound r;
+  r.eff_graph = use_graph && graph_allowed_;
+  r.pos0 = pos_;
+  r.max_out = max_out;
+  r.sparse_now = q4_qsa_is_sparse(pos_ + 7);
+  r.need_gcap = r.sparse_now ? std::min((max_ctx_ + 3) / 4, (((pos_ + 8) / 4 + 4095) / 4096) * 4096) : 0;
+  const int draft_cap_req = std::min(7, std::min(max_draft, max_out - 1));
+  int32_t cands[7] = {};
+  int32_t ids8[8];
+  const int32_t* front_ids = nullptr;  // nullptr: the drafter has just written them into d_ids_
+  r.use_lookup = hybrid_.try_propose(frontier_tok, draft_cap_req, cands, r.lprop);
+  if (r.use_lookup) {
+    ids8[0] = frontier_tok;
+    for (int k = 0; k < 7; ++k) ids8[1 + k] = cands[std::min(k, r.lprop.n_cand - 1)];
+    Q4DFlash2::set_verify_ids8_pos_async(d_ids_, ids8, d_pos0_, pos_, st_);
+    front_ids = ids8;
+  } else {
+    Q4DFlash2::set_two_ints_async(d_ids_, frontier_tok, d_pos0_, pos_, st_);
+    dflash_->draft_block_async(d_ids_, d_pos0_, d_ids_ + 1, to_dflash_weight(lm_head_), r.eff_graph);
+    if (front_->ple_is_mmap_) {  // the PLE rows are read on the host
+      ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "round ids d2h");
+      ck(cudaStreamSynchronize(st_), "round ids sync");
+      front_ids = h_ver_pin_;
+    }
+  }
+  r.draft_cap = r.use_lookup ? std::min(r.lprop.n_cand, draft_cap_req) : draft_cap_req;
+  pp_front_queue(8, front_ids, r.need_gcap, r.sparse_now, true, r.eff_graph, false, nullptr);
+  r.begun = true;
+  round_ = r;
+  return true;
+}
+
+void EngineQwen4::queue_back_round() {
+  if (!round_.begun || round_.back_queued) throw std::logic_error("queue_back_round: no round has begun");
+  pp_back_load(8);
+  run_verify_only_m8(round_);
+  // [frontier, drafted[0..6]] (d_ids_[0..7]) and ver_toks[0..7] (d_ids_[8..15])
+  ck(cudaMemcpyAsync(h_ver_pin_, d_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_), "round d2h16");
+  ck(cudaEventRecord(ev_round_, st_), "round rec");
+  round_.back_queued = true;
+  back_slot_ = live_slot_;
+}
+
+SpecRoundResult EngineQwen4::end_spec_round(const int32_t* stop_ids, int n_stop_ids, int32_t* out_tokens) {
+  if (!round_.back_queued || back_slot_ != live_slot_) throw std::logic_error("end_spec_round: no verify pass is queued");
+  ck(cudaEventSynchronize(ev_round_), "round sync");
+  ple_stage_busy_ = false;
+  const SpecRound r = round_;
+  round_ = SpecRound{};
+  back_slot_ = -1;
+  return accept_and_commit(r, stop_ids, n_stop_ids, out_tokens);
+}
+#else
+bool EngineQwen4::begin_spec_round(int32_t, int, int, bool) { throw std::runtime_error("Unsupported: a round in parts needs CUDA"); }
+void EngineQwen4::queue_back_round() { throw std::runtime_error("Unsupported: a round in parts needs CUDA"); }
+SpecRoundResult EngineQwen4::end_spec_round(const int32_t*, int, int32_t*) {
+  throw std::runtime_error("Unsupported: a round in parts needs CUDA");
+}
+#endif
+
+// Picks the tokens of a verify pass (h_ver_pin_, d_x_) and commits them on both stages.
+SpecRoundResult EngineQwen4::accept_and_commit(const SpecRound& r, const int32_t* stop_ids, int n_stop_ids,
+                                               int32_t* out_tokens) {
+  SpecRoundResult res{};
+  auto is_stop = [&](int32_t id) -> bool {
+    for (int i = 0; i < n_stop_ids; ++i) {
+      if (stop_ids[i] == id) return true;
+    }
+    return false;
+  };
+  const bool eff_graph = r.eff_graph, use_lookup = r.use_lookup;
+  const int pos0 = r.pos0, draft_cap = r.draft_cap, max_out = r.max_out;
+  const HybridProposal& lprop = r.lprop;
+  const int32_t* verify_ids = h_ver_pin_;             // [0..kVerMaxT-1]
+  const int32_t* drafted = h_ver_pin_ + 1;            // [0..kVerMaxT-2]
+  const int32_t* ver_toks = h_ver_pin_ + kVerMaxT;    // [0..kVerMaxT-1]
+#if defined(YSKN_HIP_RDNA4)
+  const int hybrid_mode = r.hybrid_mode, hybrid_match_pos = r.hybrid_match_pos;
+  const bool hybrid_resumed = r.hybrid_resumed, did_m16_verify = r.did_m16_verify;
 #endif
   int n_draft_acc = 0;
   bool hit_stop = false;
@@ -4976,7 +5326,7 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   append_committed_tokens(verify_ids, n_commit);
 
   pos_ = pos0 + n_commit;
-  frontier_logits_.publish(pos_, n_commit - 1);
+  publish_row(n_commit - 1);
 
   res.n_tokens = n_emit;
   res.n_drafted = draft_cap;
@@ -4985,14 +5335,24 @@ SpecRoundResult EngineQwen4::decode_speculative_round(
   return res;
 }
 
+void EngineQwen4::publish_row(int slot) {
+  if (slot >= 0 && d_x_keep_) {
+    ck(cudaMemcpyAsync(d_x_keep_, d_x_ + size_t(slot) * H_, size_t(H_) * sizeof(float), cudaMemcpyDeviceToDevice, st_), "keep row");
+    ck(cudaMemcpyAsync(d_x_h_keep_, d_x_h_ + size_t(slot) * H_, size_t(H_) * sizeof(__half), cudaMemcpyDeviceToDevice, st_),
+       "keep row h");
+    slot = 0;
+  }
+  frontier_logits_.publish(pos_, slot);
+}
+
 void EngineQwen4::materialize_logits() {
   if (!has_frontier_logits()) {
     throw std::logic_error("Frontier logits are unavailable at the current position. Run a forward pass first.");
   }
   const int slot = frontier_logits_.slot();
   if (slot < 0) return;
-  const float* x_row = d_x_ + size_t(slot) * H_;
-  const __half* x_h_row = d_x_h_ + size_t(slot) * H_;
+  const float* x_row = (d_x_keep_ ? d_x_keep_ : d_x_) + size_t(slot) * H_;
+  const __half* x_h_row = (d_x_h_keep_ ? d_x_h_keep_ : d_x_h_) + size_t(slot) * H_;
   if (lm_head_.dtype == DT_NVFP4) {
     ck(q4_lm_head_argmax_nvfp4(dt_ws_, as_nvfp4_view(lm_head_), x_h_row, d_tok_out_, nullptr, d_logits_, false, st_), "lazy logits nvfp4");
   } else if (lm_head_.dtype == DT_Q8_32) {

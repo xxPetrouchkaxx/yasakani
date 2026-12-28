@@ -653,6 +653,11 @@ def run_serve(
                     eng = None  # Already closed under gen_lock.
                     h.say("error: fatal KV control failure; restart the server")
                     return 1
+                fatal = getattr(eng, "fatal", None)
+                if isinstance(fatal, str) and fatal:         # two conversations on one engine: an error of the GPU ends both
+                    h.sleep(1.0)
+                    h.say("error: the engine failed (%s); the server stops" % fatal)
+                    return 1
                 if sched is not None and sched.error is not None:
                     h.sleep(1.0)
                     h.say("error: the engine failed (%s); the server stops" % sched.error)

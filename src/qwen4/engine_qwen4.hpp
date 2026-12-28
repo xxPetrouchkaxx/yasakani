@@ -1659,6 +1659,28 @@ class EngineQwen4 {
       int32_t frontier_tok, int max_draft,
       const int32_t* stop_ids, int n_stop_ids,
       int32_t* out_tokens, int max_out, bool use_graph = true);
+  // Two conversations at once with a layer split.  The live conversation is the one every other method works on.  A round of
+  // decode_speculative_round is cut into three: begin (draft + front stage), back (back stage; the front stage is free for the
+  // other conversation) and end (wait, accept, commit).  Only one conversation may be between back and end.  begin returns false
+  // when this round has to be a plain decode_speculative_round (no draft fits).
+  void open_slots(int n);
+  void select_slot(int i);
+  int n_slots() const noexcept { return n_slots_; }
+  bool begin_spec_round(int32_t frontier_tok, int max_draft, int max_out, bool use_graph);
+  void queue_back_round();
+  SpecRoundResult end_spec_round(const int32_t* stop_ids, int n_stop_ids, int32_t* out_tokens);
+  int round_max_out() const noexcept { return round_.max_out; }  // the most tokens the round on its way can give
+  // Called twice per chunk of an overlapped prefill, so that the other conversation can go on.  phase 0: the front stage has the
+  // chunk, the back stage not yet: end and begin a round here.  phase 1 (not after the last chunk): both have it: queue the back
+  // stage of that round here.  In this order neither GPU waits.  The hook may select the other conversation and may change `rows`
+  // with set_chunk_hook.  It returns 0: go on, 1: cancel (only this prefill: the engine-wide cancel flag stays as it is), 2: pause:
+  // the next chunk is the last one of this call (prefill_fed), and prefill_part goes on later.
+  // rows: the largest chunk while a hook is set (0: no limit).
+  using ChunkHook = int (*)(void* user, int phase);
+  // prefill in parts: `resume` goes on after a pause (no turn boundary there).  Returns the next token, or -1 after a pause.
+  int32_t prefill_part(const int32_t* ids, int n, bool resume);
+  int prefill_fed() const noexcept { return prefill_fed_; }
+  void set_chunk_hook(ChunkHook f, void* user, int rows) noexcept { chunk_hook_ = f; chunk_hook_user_ = user; chunk_hook_rows_ = rows; }
   void profile_decode(int iters = 16);
   void profile_verify_m8(int iters = 16);
   bool get_logits(std::vector<float>& out);
@@ -1798,12 +1820,28 @@ class EngineQwen4 {
   void pp_init(int split_layer);
   void pp_front_pass(int T, const int32_t* host_ids, int gcap, bool sparse_now, bool verify_m8, bool use_graph,
                      bool prefill_qsa, std::vector<LayerChecksum>* out_chk);
+  void pp_front_queue(int T, const int32_t* host_ids, int gcap, bool sparse_now, bool verify_m8, bool use_graph,
+                      bool prefill_qsa, std::vector<LayerChecksum>* out_chk);  // up to the residual in h_pp_H_
+  void pp_back_load(int T);                                                  // the residual into d_H_
+  void pp_make_handoff();
   void pp_front_commit(int n_commit, bool use_graph);
   void pp_reject(const char* what) const;
   void stage_forward(int T, int gcap, bool sparse_now, bool verify_m8, bool use_graph, bool prefill_qsa,
                      std::vector<LayerChecksum>* out_chk);
   cudaError_t sync_stage_streams() const noexcept;
   void ensure_verify_buffers();
+  struct SpecRound {  // a speculative round between its verify pass and its commit
+    bool begun = false, back_queued = false;
+    bool eff_graph = false, sparse_now = false, use_lookup = false;
+    int need_gcap = 0, pos0 = 0, draft_cap = 0, max_out = 0;
+    HybridProposal lprop{};
+#if defined(YSKN_HIP_RDNA4)
+    int hybrid_mode = -1, hybrid_match_pos = -1;
+    bool hybrid_resumed = false, did_m16_verify = false;
+#endif
+  };
+  void run_verify_only_m8(const SpecRound& r);
+  SpecRoundResult accept_and_commit(const SpecRound& r, const int32_t* stop_ids, int n_stop_ids, int32_t* out_tokens);
   void verify_stage_m8_impl(const int32_t* tokens, int32_t n,
                             float* logits_out, int32_t* argmax_out,
                             float* top1_val_out);
@@ -1828,6 +1866,10 @@ class EngineQwen4 {
     float* scores;
   };
   const PointerCapture* pointer_capture_ = nullptr;
+  struct ConvSlot;
+  void alloc_conv(ConvSlot& s);
+  void swap_conv(ConvSlot& s) noexcept;
+  void release_conv() noexcept;  // graphs and host buffers of the live conversation
   int32_t prefill_internal(const int32_t* ids, int N, std::vector<LayerChecksum>* out_chk,
                            bool capture_prompt_ckpt, float* out_hidden = nullptr,
                            bool compute_logits = true);
@@ -1836,8 +1878,13 @@ class EngineQwen4 {
   void upload_ple_host_async(int T, const float* src_f32, const uint16_t* src_h);
   void stage_ple_mmap_async(const int32_t* ids, int T);
   void materialize_logits();
+  void publish_row(int slot);  // the logits at pos_ come from row `slot` of the last pass
   template <class Read> bool read_frontier_logits(Read&& read);
-  bool has_frontier_logits() const noexcept { return frontier_logits_.valid_at(pos_); }
+  // The logits of a drafted round are computed late, from the last hidden row.  With two conversations that row is kept
+  // (d_x_keep_), because the next pass of the other one overwrites d_x_.
+  bool has_frontier_logits() const noexcept {
+    return frontier_logits_.valid_at(pos_);
+  }
   template <class F> void state_segments(bool logits_valid, F&& f) const;
   template <class F> void ckpt_segments(F&& f) const;
 
@@ -1870,6 +1917,7 @@ class EngineQwen4 {
   cudaEvent_t ev_pp_out_ = nullptr;               // front: the residual is in h_pp_H_
   cudaEvent_t ev_pp_in_ = nullptr;                // back: h_pp_H_ was read and may be overwritten
   cudaEvent_t ev_pp_chunk_[2] = {nullptr, nullptr};  // back: end of the last two prefill chunks (overlapped prefill)
+  cudaEvent_t ev_round_ = nullptr;                // back: the results of the verify pass are on the host
 
   int H_ = 2048, L_ = 40, V_ = 248320, hc_ = 4, hc_lr_ = 256;
   int max_ctx_ = 32768, pos_ = 0;
@@ -2097,10 +2145,72 @@ class EngineQwen4 {
   // 4-slot lightweight host-pinned non-KV recurrent checkpoint ring (slots 0..2: prompt boundaries; slot 3: rolling/pre-commit)
   std::array<RecurrentCheckpointSlot, kQ4CkptTotalSlots> ckpt_slots_{};
   int ckpt_ring_cursor_ = 0;
+  SpecRound round_{};
   int32_t fed_history_base_pos_ = 0;
   std::vector<int32_t> fed_history_;
   std::vector<uint64_t> prefix_hashes_;
   uint64_t prefix_branch_epoch_ = 1;
+
+  // The members above that belong to one conversation, for the conversations that are not live (swap_conv).  Everything else is
+  // shared: weights, scratch, streams.  Shared scratch is safe because each GPU works on one conversation at a time in stream
+  // order; what a verify pass leaves for its commit is per conversation here, because on the front GPU the pass of the other
+  // conversation comes in between.
+  struct ConvSlot {
+    struct Layer {
+      float *gdn_conv_st = nullptr, *gdn_S = nullptr, *ple_conv_st = nullptr;
+      uint16_t *k_bf16 = nullptr, *v_bf16 = nullptr;
+      Q4RotG4Layer rotg4{};
+      uint8_t* idx_kp_fp8 = nullptr;
+      float *idx_kp_sc = nullptr, *idx_tail_k = nullptr;
+      int32_t *idx_tail_pos0 = nullptr, *idx_tail_len = nullptr;
+    };
+    std::vector<Layer> layers;
+    float *gdn_S_pool = nullptr, *gdn_conv_pool = nullptr;
+    int32_t* ple_ctx2 = nullptr;
+    int32_t ple_ctx2_h[2] = {248044, 248044};
+    int pos = 0, rope_delta = 0;
+    int32_t *ids = nullptr, *pos0 = nullptr, *n_commit = nullptr, *ver_toks_out = nullptr, *tok_out = nullptr;
+    float *ple_gvn = nullptr, *logits = nullptr;
+    float* x_keep = nullptr;
+    __half* x_h_keep = nullptr;
+    bool verify_bufs_ready = false;
+    int32_t* ver_pin = nullptr;
+    float *ver_qkvz8 = nullptr, *ver_q8 = nullptr, *ver_k8 = nullptr, *ver_v8 = nullptr, *ver_b8 = nullptr, *ver_g8 = nullptr;
+    int32_t* ver_rtag = nullptr;
+    uint16_t *ver_rk8 = nullptr, *ver_rv8 = nullptr;
+    float* ver_idx_k = nullptr;
+    int32_t* ver_idx_m = nullptr;
+    Q4QsaVerifyMeta* qsa_metas = nullptr;
+    float* pp_H = nullptr;
+    int32_t* pp_ids = nullptr;
+    cudaEvent_t ev_ids = nullptr, ev_out = nullptr, ev_in = nullptr, ev_round = nullptr;
+    cudaGraphExec_t decode_graph = nullptr, verify_graph = nullptr, vonly_graph = nullptr, commit_graph = nullptr;
+    bool g_sparse = false, v_sparse = false, vo_sparse = false;
+    int g_gcap = 0, v_gcap = 0, vo_gcap = 0, g_rope = 0, v_rope = 0, vo_rope = 0;
+    HybridSpecController hybrid{};
+    Q4SamplingParams samp_cfg{};
+    Q4SplitMix64Rng rng{0};
+    Q4FrontierLogits frontier{};
+    std::array<RecurrentCheckpointSlot, kQ4CkptTotalSlots> ckpt{};
+    int ckpt_cursor = 0;
+    SpecRound round{};
+    int32_t fed_base = 0;
+    std::vector<int32_t> fed;
+    std::vector<uint64_t> hashes;
+    uint64_t epoch = 1;
+    Q4DFlash2::Conv draft{};
+  };
+  static constexpr int kMaxSlots = 2;
+  std::array<ConvSlot, kMaxSlots> slots_{};  // slots_[live_slot_] is empty
+  int n_slots_ = 1, live_slot_ = 0;
+  int back_slot_ = -1;                       // the conversation between queue_back_round and end_spec_round
+  float* d_x_keep_ = nullptr;                // [H] the last hidden row of the live conversation (two conversations only)
+  __half* d_x_h_keep_ = nullptr;             // [H]
+  int prefill_fed_ = 0;                      // the tokens the last prefill read (fewer than given after a pause)
+  ChunkHook chunk_hook_ = nullptr;
+  void* chunk_hook_user_ = nullptr;
+  int chunk_hook_rows_ = 0;
+  bool hook_live_ = false;                   // inside prefill_part and not inside its hook: a replay (truncate) never calls it
 };
 
 }  // namespace yskn_q4

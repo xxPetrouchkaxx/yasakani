@@ -1098,8 +1098,7 @@ def cmd_serve(args) -> int:
     cli_common.validate_family_options("qwen4", "serve", args, say=h.say)
     _, prefix_cache_mb = cli_common.validate_serve_args(args)
     conv_cache_mib, conv_explicit = c._resolve_serve_conv_cache_mib(args)
-    if c._parallel_count(None, env=True) >= 2:
-        h.say("note: --parallel is not supported for Qwen4-35B-A3B yet: serving one request at a time")
+    parallel = c._parallel_count(None, env=True)
 
     default_seed = c._serve_default_seed(args)
     cfg = ServerConfig(
@@ -1148,14 +1147,53 @@ def cmd_serve(args) -> int:
         cli_common.emit_dump_config(payload)
         return 0
 
+    def _open_slots(state, eng, runner, fmt, li):
+        """Two conversations at once: (the group that closes the engine, the first runner), or (eng, runner) and why not."""
+        from . import qwen4_slots
+        from .qwen4_runner import Qwen4Runner
+        from .qwen4_tokenizer import committed_turns_enabled
+        from .server import SlotPool
+
+        why = ("only 2 requests at once are supported" if parallel != qwen4_slots.N_SLOTS
+               else "it needs --split-layer (two GPUs)" if not getattr(eng, "pp_split", 0)
+               else "--loop is on" if int(li.get("passes", 1)) > 1
+               else "image input is on" if getattr(runner, "vision", None) is not None
+               else "committed turns are on" if committed_turns_enabled()
+               else "this engine library cannot hold two conversations" if qwen4_slots.slot_functions(eng.lib) is None
+               else "")
+        if why:
+            h.say("note: YASAKANI_PARALLEL=%d is off for Qwen4-35B-A3B (%s): serving one request at a time" % (parallel, why))
+            return eng, runner
+        group = qwen4_slots.SlotGroup(eng)
+        try:
+            seed0 = int(getattr(args, "seed0", 1) or 1)
+            runners = [Qwen4Runner(e, fmt, seed0=seed0 + 1000003 * i, model_id=runner.model_id, draft_policy=runner.draft_policy)
+                       for i, e in enumerate(group.engines)]
+            if not args.no_warmup:
+                for r in runners:
+                    r.warmup()
+        except BaseException:
+            group.close()
+            raise
+        if group.attach_conv_cache(conv_cache_mib):
+            h.say("conversation cache: up to %d MiB of pinned host memory, shared by the two conversations" % conv_cache_mib)
+        state.pool = SlotPool(runners, status=group.status)
+        state.metrics.places = len(runners)
+        h.say("two requests at once: %d tokens of context each" % eng.max_ctx)
+        return group, runners[0]
+
     def _setup(_state, cur_cfg, base: str):
         info, eng, _fmt, runner, cur_plan = _resolve("_qwen4_open_stack", open_stack)(args, warm=not args.no_warmup)
         cur_cfg.model_id = info["model_id"]
         cur_cfg.steer_specs = tuple(getattr(args, "steer_specs", ()) or ())
         li = getattr(args, "loop_info", None) or {}
-        note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
-        if note and (conv_explicit or getattr(eng, "conv_cache", None) is not None):
-            h.say(note)
+        serving = eng
+        if parallel >= 2:
+            serving, runner = _open_slots(_state, eng, runner, _fmt, li)
+        if serving is eng:
+            note = setup_conv_cache(eng, conv_cache_mib, loop_passes=int(li.get("passes", 1)))
+            if note and (conv_explicit or getattr(eng, "conv_cache", None) is not None):
+                h.say(note)
         qrun.configure_server_config(
             cur_cfg,
             loop_passes=int(li.get("passes", 1)),
@@ -1172,7 +1210,7 @@ def cmd_serve(args) -> int:
                 ", image input on" if getattr(runner, "vision", None) is not None else "",
             )
         ]
-        return eng, runner, None, ready
+        return serving, runner, None, ready
 
     return cli_common.run_serve(args, cfg, _setup, hooks=h, thread_name="yasakani-http")
 
